@@ -40,7 +40,8 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "README_zh.md"
+    "README_zh.md",
+    "LICENSE"
   ],
   "engines": {
     "dsh": "^0.3.0-rc.4"
