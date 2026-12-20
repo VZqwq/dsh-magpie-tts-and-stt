@@ -40,7 +40,8 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "README_zh.md",
+    "README_zhcn.md",
+    "README_zhtw.md",
     "LICENSE",
     "docs"
   ],

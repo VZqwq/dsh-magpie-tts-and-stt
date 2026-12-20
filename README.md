@@ -1,4 +1,4 @@
-*English* [中文](README_zh.md)
+*English* | [简体中文](README_zhcn.md) | [繁体中文](README_zhtw.md)
 
 # Magpie voice input and read aloud
 
