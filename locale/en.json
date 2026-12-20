@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Magpie voice input and read aloud",
+    "description": "Adds microphone voice input and assistant read-aloud buttons backed by the local Magpie gateway. On enable it checks whether Magpie is running and rechecks every 50 seconds; buttons appear only while Magpie answers. Requires Magpie at http://127.0.0.1:3425. Sends recordings and assistant text to your local Magpie gateway."
+  }
+}

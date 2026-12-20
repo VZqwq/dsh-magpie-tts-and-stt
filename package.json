@@ -1,0 +1,58 @@
+{
+  "name": "@vzqwq/dsh-magpie-tts-and-stt",
+  "version": "1.0.0",
+  "description": "Self-contained Magpie voice input and read aloud buttons for DeepSeek Harness, using the official icons",
+  "type": "module",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VZqwq/dsh-magpie-tts-and-stt.git"
+  },
+  "homepage": "https://github.com/VZqwq/dsh-magpie-tts-and-stt#readme",
+  "bugs": {
+    "url": "https://github.com/VZqwq/dsh-magpie-tts-and-stt/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "plugin",
+    "bundle",
+    "tts",
+    "stt",
+    "voice",
+    "magpie",
+    "workbuddy"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "README_zh.md"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}
