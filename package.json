@@ -1,7 +1,7 @@
 {
   "name": "@vzqwq/dsh-magpie-tts-and-stt",
   "version": "1.0.0",
-  "description": "Self-contained Magpie voice input and read aloud buttons for DeepSeek Harness, using the official icons",
+  "description": "用本机 Magpie 网关驱动 DSH 语音输入与朗读按钮的自包含插件，沿用官方语音图标",
   "type": "module",
   "license": "MIT",
   "publishConfig": {
@@ -41,7 +41,8 @@
     "icon.svg",
     "README.md",
     "README_zh.md",
-    "LICENSE"
+    "LICENSE",
+    "docs"
   ],
   "engines": {
     "dsh": "^0.3.0-rc.4"
