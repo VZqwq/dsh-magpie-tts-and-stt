@@ -4,6 +4,7 @@
   "description": "用本机 Magpie 网关驱动 DSH 语音输入与朗读按钮的自包含插件，沿用官方语音图标",
   "type": "module",
   "license": "MIT",
+  "author": "VZqwq",
   "publishConfig": {
     "access": "public"
   },
@@ -27,6 +28,7 @@
     "magpie",
     "workbuddy"
   ],
+  "icon": "./icon.svg",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
