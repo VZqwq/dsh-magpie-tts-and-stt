@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const SAMPLE_RATE = 16000
-    const STREAM_INTERVAL_MS = 800
+    const STREAM_INTERVAL_MS = 600
     const MIN_STREAM_SAMPLES = 4800
     const MAX_RECORDING_MS = 60000
     const STOP_GRACE_MS = 250
@@ -211,9 +211,15 @@ window.__ModuleLoader__.load({
       const sendPartial = async (session) => {
         if (session.cancelled || session.finishing || session.inFlight) return
         if (session.insertion?.mode !== 'set') return
-        if (session.lastSilentChunk < 0) return
-        const boundarySamples = session.chunkEnds[session.lastSilentChunk] ?? 0
-        if (boundarySamples < MIN_STREAM_SAMPLES || boundarySamples <= session.lastSentSamples) return
+        const total = session.totalSamples
+        if (total < MIN_STREAM_SAMPLES) return
+        let boundarySamples = total
+        if (session.lastSilentChunk >= 0) {
+          const silentBoundary = session.chunkEnds[session.lastSilentChunk] ?? 0
+          if (silentBoundary > session.lastSentSamples) boundarySamples = silentBoundary
+          else if (total - session.lastSentSamples < MIN_STREAM_SAMPLES) return
+        } else if (total - session.lastSentSamples < MIN_STREAM_SAMPLES) return
+        if (boundarySamples <= session.lastSentSamples) return
         session.inFlight = true
         const controller = new AbortController()
         session.controller = controller

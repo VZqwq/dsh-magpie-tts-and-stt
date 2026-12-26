@@ -1,6 +1,6 @@
 {
   "name": "@vzqwq/dsh-magpie-tts-and-stt",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "用本机 Magpie 网关驱动 DSH 语音输入与朗读按钮的自包含插件，组合 Magpie 官方标志与官方语音图标",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

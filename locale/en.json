@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Magpie voice input and read aloud",
-    "description": "Adds voice input and read aloud buttons backed by the local Magpie gateway. The icon combines the official Magpie mark with the official DSH read-aloud and voice-input icons. Voice input transcribes finished phrases at detected pauses and updates the input box live, replacing it with the final transcript on stop. Read aloud splits the reply into sentences, prefetches synthesis segment by segment, and schedules seamless playback with Web Audio. Probes Magpie on enable and rechecks every 50 seconds; buttons show only while Magpie answers. Requires Magpie at http://127.0.0.1:3425. Audio and text go only to your local Magpie gateway.",
+    "description": "Adds voice input and read aloud buttons backed by the local Magpie gateway. The icon combines the official Magpie mark with the official DSH read-aloud and voice-input icons. Voice input keeps transcribing about every 0.6 seconds while recording and updates the input box live, replacing it with the final transcript on stop. Read aloud splits the reply into sentences, prefetches synthesis segment by segment, and schedules seamless playback with Web Audio. Probes Magpie on enable and rechecks every 50 seconds; buttons show only while Magpie answers. Requires Magpie at http://127.0.0.1:3425. Audio and text go only to your local Magpie gateway.",
     "detail": "docs/DETAIL.md"
   }
 }
