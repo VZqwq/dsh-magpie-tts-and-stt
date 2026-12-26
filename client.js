@@ -10,9 +10,14 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const SAMPLE_RATE = 16000
-    const STREAM_INTERVAL_MS = 1000
+    const STREAM_INTERVAL_MS = 800
     const MIN_STREAM_SAMPLES = 4800
     const MAX_RECORDING_MS = 60000
+    const STOP_GRACE_MS = 250
+    const FINAL_PADDING_SAMPLES = 4800
+    const SILENCE_MIN_RMS = 0.006
+    const SILENCE_MAX_RMS = 0.03
+    const SILENCE_RATIO = 0.12
 
     function MicIcon() {
       return h('svg', { width: 18, height: 18, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1, 'aria-hidden': true },
@@ -67,17 +72,21 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function collectSamples(session) {
-      const merged = new Float32Array(session.totalSamples)
+    function collectSamples(session, limit) {
+      const count = Math.max(0, Math.min(session.totalSamples, limit ?? session.totalSamples))
+      const merged = new Float32Array(count)
       let offset = 0
       for (const chunk of session.samples) {
-        merged.set(chunk, offset)
-        offset += chunk.length
+        if (offset >= count) break
+        const take = Math.min(chunk.length, count - offset)
+        merged.set(take === chunk.length ? chunk : chunk.subarray(0, take), offset)
+        offset += take
       }
       return merged
     }
 
     function releaseAudio(session) {
+      session.released = true
       if (session.timer !== null) { clearInterval(session.timer); session.timer = null }
       if (session.maxTimer !== null) { clearTimeout(session.maxTimer); session.maxTimer = null }
       if (session.controller) { try { session.controller.abort() } catch {} session.controller = null }
@@ -90,25 +99,42 @@ window.__ModuleLoader__.load({
       if (context && context.state !== 'closed') void context.close().catch(() => {})
     }
 
-    function applyTranscript(session, inputActions, text) {
+    function insertFallback(inputActions, text, span) {
+      let inserted = false
+      if (inputActions?.insertText && span !== undefined) inserted = inputActions.insertText(text, span)
+      if (!inserted && inputActions?.insertText) inserted = inputActions.insertText(text, inputActions.captureInsertion())
+      if (!inserted) {
+        const target = document.activeElement
+        if (target && typeof target.setRangeText === 'function') {
+          const start = target.selectionStart ?? target.value.length
+          target.setRangeText(text, start, target.selectionEnd ?? start, 'end')
+          target.dispatchEvent(new Event('input', { bubbles: true }))
+          inserted = true
+        }
+      }
+      return inserted
+    }
+
+    function applyTranscript(session, inputActions, text, isFinal) {
       const insertion = session.insertion
       if (!insertion || text.length === 0) return
-      if (insertion.mode === 'set' && session.liveDraft !== insertion.appliedDraft) insertion.mode = 'append'
-      if (insertion.mode === 'set') {
-        const candidate = insertion.baseDraft.slice(0, insertion.start) + text + insertion.baseDraft.slice(insertion.end)
-        inputActions.setDraft(candidate)
-        insertion.appliedDraft = candidate
-        session.liveDraft = candidate
-        insertion.lastText = text
+      if (insertion.mode === 'append') {
+        if (!isFinal) return
+        insertFallback(inputActions, text, insertion.span)
         return
       }
-      let delta = ''
-      if (insertion.lastText.length === 0) delta = text
-      else if (text.startsWith(insertion.lastText)) delta = text.slice(insertion.lastText.length)
-      else return
-      if (delta.length === 0) return
-      const inserted = inputActions.insertText(delta, inputActions.captureInsertion())
-      if (inserted) insertion.lastText = text
+      if (session.liveDraft !== insertion.appliedDraft && !insertion.appliedDrafts.has(session.liveDraft)) {
+        insertion.mode = 'append'
+        if (!isFinal) return
+        insertFallback(inputActions, text, insertion.span)
+        return
+      }
+      const candidate = insertion.baseDraft.slice(0, insertion.start) + text + insertion.baseDraft.slice(insertion.end)
+      inputActions.setDraft(candidate)
+      insertion.appliedDraft = candidate
+      insertion.appliedDrafts.add(candidate)
+      session.liveDraft = candidate
+      insertion.lastText = text
     }
 
     function MicButton({ status, inputActions, useInput }) {
@@ -137,19 +163,23 @@ window.__ModuleLoader__.load({
 
       const sendPartial = async (session) => {
         if (session.cancelled || session.finishing || session.inFlight) return
-        if (session.totalSamples < MIN_STREAM_SAMPLES) return
+        if (session.insertion?.mode !== 'set') return
+        if (session.lastSilentChunk < 0) return
+        const boundarySamples = session.chunkEnds[session.lastSilentChunk] ?? 0
+        if (boundarySamples < MIN_STREAM_SAMPLES || boundarySamples <= session.lastSentSamples) return
         session.inFlight = true
         const controller = new AbortController()
         session.controller = controller
         try {
           const response = await fetch('/magpie-voice/transcribe', {
-            method: 'POST', body: encodeWave(collectSamples(session)), signal: controller.signal,
+            method: 'POST', body: encodeWave(collectSamples(session, boundarySamples)), signal: controller.signal,
           })
           const result = await response.json()
           if (!response.ok) throw new Error(result?.error || 'transcribe failed')
           if (session.cancelled || session.finishing || sessionRef.current !== session) return
+          session.lastSentSamples = boundarySamples
           const text = typeof result?.text === 'string' ? result.text : ''
-          if (text.length > 0) applyTranscript(session, inputActions, text)
+          if (text.length > 0) applyTranscript(session, inputActions, text, false)
         } catch {
           // Partial failures stay silent; the final request reports errors.
         } finally {
@@ -162,17 +192,23 @@ window.__ModuleLoader__.load({
         const session = sessionRef.current
         if (!session || session.finishing || session.phase !== 'recording') return
         session.finishing = true
-        const samples = collectSamples(session)
-        releaseAudio(session)
+        if (session.timer !== null) { clearInterval(session.timer); session.timer = null }
+        if (session.controller) { try { session.controller.abort() } catch {} session.controller = null }
         setPhase('busy')
         try {
+          await new Promise(resolve => setTimeout(resolve, STOP_GRACE_MS))
+          if (session.cancelled) { releaseAudio(session); return }
+          const samples = collectSamples(session, session.totalSamples)
+          releaseAudio(session)
           if (samples.length === 0) throw new Error('没有录到音频')
-          const response = await fetch('/magpie-voice/transcribe', { method: 'POST', body: encodeWave(samples) })
+          const padded = new Float32Array(samples.length + FINAL_PADDING_SAMPLES)
+          padded.set(samples)
+          const response = await fetch('/magpie-voice/transcribe', { method: 'POST', body: encodeWave(padded) })
           const result = await response.json()
           if (!response.ok) throw new Error(result?.error || '转写失败')
           const text = typeof result?.text === 'string' ? result.text : ''
           if (text.length > 0) {
-            applyTranscript(session, inputActions, text)
+            applyTranscript(session, inputActions, text, true)
           } else if (session.insertion?.lastText.length === 0) {
             setError('没有识别到文字')
           }
@@ -194,12 +230,14 @@ window.__ModuleLoader__.load({
         const startPos = span && Number.isFinite(span.start) ? span.start : baseDraft.length
         const endPos = span && Number.isFinite(span.end) ? span.end : startPos
         const session = {
-          phase: 'requesting', cancelled: false, finishing: false, inFlight: false,
-          samples: [], totalSamples: 0, timer: null, maxTimer: null, controller: null,
+          phase: 'requesting', cancelled: false, finishing: false, released: false, inFlight: false,
+          samples: [], totalSamples: 0, chunkEnds: [], peakRms: 0, lastSilentChunk: -1, lastSentSamples: 0,
+          timer: null, maxTimer: null, controller: null,
           stream: null, context: null, source: null, processor: null, sink: null,
           liveDraft: baseDraft,
           insertion: {
-            baseDraft, start: startPos, end: endPos, lastText: '', appliedDraft: baseDraft,
+            baseDraft, start: startPos, end: endPos, span, lastText: '', appliedDraft: baseDraft,
+            appliedDrafts: new Set([baseDraft]),
             mode: hasReferencesRef.current ? 'append' : 'set',
           },
         }
@@ -216,10 +254,18 @@ window.__ModuleLoader__.load({
           const source = context.createMediaStreamSource(stream)
           const processor = context.createScriptProcessor(4096, 1, 1)
           processor.onaudioprocess = event => {
-            if (session.cancelled || session.finishing) return
+            if (session.cancelled || session.released) return
             const input = event.inputBuffer.getChannelData(0)
-            session.samples.push(new Float32Array(input))
-            session.totalSamples += input.length
+            const copy = new Float32Array(input)
+            session.samples.push(copy)
+            session.totalSamples += copy.length
+            session.chunkEnds.push(session.totalSamples)
+            let sum = 0
+            for (let i = 0; i < copy.length; i++) sum += copy[i] * copy[i]
+            const rms = Math.sqrt(sum / copy.length)
+            if (rms > session.peakRms) session.peakRms = rms
+            const threshold = Math.min(SILENCE_MAX_RMS, Math.max(SILENCE_MIN_RMS, session.peakRms * SILENCE_RATIO))
+            if (rms < threshold) session.lastSilentChunk = session.samples.length - 1
           }
           const sink = context.createGain()
           sink.gain.value = 0
