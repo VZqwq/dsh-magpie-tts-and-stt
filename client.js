@@ -122,6 +122,7 @@ window.__ModuleLoader__.load({
       const hasReferencesRef = React.useRef(hasReferences)
       liveDraftRef.current = liveDraft
       hasReferencesRef.current = hasReferences
+      if (sessionRef.current) sessionRef.current.liveDraft = liveDraft
 
       const cancel = () => {
         const session = sessionRef.current
@@ -241,11 +242,6 @@ window.__ModuleLoader__.load({
           }
         }
       }
-
-      React.useEffect(() => {
-        const session = sessionRef.current
-        if (session) session.liveDraft = liveDraft
-      }, [liveDraft])
 
       if (!running) return null
       const busy = phase === 'busy'
