@@ -9,6 +9,11 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
 
+    const SAMPLE_RATE = 16000
+    const STREAM_INTERVAL_MS = 1000
+    const MIN_STREAM_SAMPLES = 4800
+    const MAX_RECORDING_MS = 60000
+
     function MicIcon() {
       return h('svg', { width: 18, height: 18, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1, 'aria-hidden': true },
         h('rect', { x: 5.15, y: 1.65, width: 5.7, height: 8.7, rx: 2.85 }),
@@ -33,7 +38,7 @@ window.__ModuleLoader__.load({
       const text = (at, value) => { for (let i = 0; i < value.length; i++) bytes[at + i] = value.charCodeAt(i) }
       text(0, 'RIFF'); view.setUint32(4, bytes.length - 8, true); text(8, 'WAVE'); text(12, 'fmt ')
       view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
-      view.setUint32(24, 16000, true); view.setUint32(28, 32000, true)
+      view.setUint32(24, SAMPLE_RATE, true); view.setUint32(28, SAMPLE_RATE * 2, true)
       view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, 'data')
       view.setUint32(40, samples.length * 2, true)
       for (let i = 0; i < samples.length; i++) {
@@ -41,6 +46,15 @@ window.__ModuleLoader__.load({
         view.setInt16(44 + i * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true)
       }
       return bytes
+    }
+
+    function describeError(error) {
+      if (error && typeof error.name === 'string') {
+        if (error.name === 'NotAllowedError' || error.name === 'SecurityError') return '麦克风权限被拒绝'
+        if (error.name === 'NotFoundError' || error.name === 'OverconstrainedError') return '未找到麦克风设备'
+        if (error.name === 'NotReadableError') return '麦克风被其他程序占用'
+      }
+      return error instanceof Error ? error.message : String(error)
     }
 
     function makeStatusStore() {
@@ -53,107 +67,203 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function MicButton({ status, inputActions }) {
-      const running = React.useSyncExternalStore(status.subscribe, status.getSnapshot)
-      const [phase, setPhase] = React.useState('idle')
-      const [message, setMessage] = React.useState('')
-      const recorderRef = React.useRef(null)
-      const streamRef = React.useRef(null)
-      const contextRef = React.useRef(null)
-      const chunksRef = React.useRef([])
-      const timerRef = React.useRef(null)
+    function collectSamples(session) {
+      const merged = new Float32Array(session.totalSamples)
+      let offset = 0
+      for (const chunk of session.samples) {
+        merged.set(chunk, offset)
+        offset += chunk.length
+      }
+      return merged
+    }
 
-      const release = () => {
-        if (timerRef.current !== null) { clearTimeout(timerRef.current); timerRef.current = null }
-        try { if (recorderRef.current?.state === 'recording') recorderRef.current.stop() } catch {}
-        recorderRef.current = null
-        streamRef.current?.getTracks().forEach(track => track.stop())
-        streamRef.current = null
-        const context = contextRef.current
-        contextRef.current = null
-        chunksRef.current = []
-        if (context && context.state !== 'closed') void context.close()
+    function releaseAudio(session) {
+      if (session.timer !== null) { clearInterval(session.timer); session.timer = null }
+      if (session.maxTimer !== null) { clearTimeout(session.maxTimer); session.maxTimer = null }
+      if (session.controller) { try { session.controller.abort() } catch {} session.controller = null }
+      try { if (session.processor) session.processor.disconnect() } catch {}
+      try { if (session.source) session.source.disconnect() } catch {}
+      try { if (session.sink) session.sink.disconnect() } catch {}
+      try { session.stream?.getTracks().forEach(track => track.stop()) } catch {}
+      const context = session.context
+      session.context = null
+      if (context && context.state !== 'closed') void context.close().catch(() => {})
+    }
+
+    function applyTranscript(session, inputActions, text) {
+      const insertion = session.insertion
+      if (!insertion || text.length === 0) return
+      if (insertion.mode === 'set' && session.liveDraft !== insertion.appliedDraft) insertion.mode = 'append'
+      if (insertion.mode === 'set') {
+        const candidate = insertion.baseDraft.slice(0, insertion.start) + text + insertion.baseDraft.slice(insertion.end)
+        inputActions.setDraft(candidate)
+        insertion.appliedDraft = candidate
+        session.liveDraft = candidate
+        insertion.lastText = text
+        return
+      }
+      let delta = ''
+      if (insertion.lastText.length === 0) delta = text
+      else if (text.startsWith(insertion.lastText)) delta = text.slice(insertion.lastText.length)
+      else return
+      if (delta.length === 0) return
+      const inserted = inputActions.insertText(delta, inputActions.captureInsertion())
+      if (inserted) insertion.lastText = text
+    }
+
+    function MicButton({ status, inputActions, useInput }) {
+      const running = React.useSyncExternalStore(status.subscribe, status.getSnapshot)
+      const liveDraft = useInput(s => s.draft)
+      const hasReferences = useInput(s => s.occurrences.length > 0)
+      const [phase, setPhase] = React.useState('idle')
+      const [error, setError] = React.useState('')
+      const sessionRef = React.useRef(null)
+      const liveDraftRef = React.useRef(liveDraft)
+      const hasReferencesRef = React.useRef(hasReferences)
+      liveDraftRef.current = liveDraft
+      hasReferencesRef.current = hasReferences
+
+      const cancel = () => {
+        const session = sessionRef.current
+        if (!session) return
+        session.cancelled = true
+        releaseAudio(session)
+        sessionRef.current = null
+        setPhase('idle')
       }
 
-      React.useEffect(() => () => { release() }, [])
+      React.useEffect(() => () => { cancel() }, [])
 
-      const finish = async () => {
-        const recorder = recorderRef.current
-        const context = contextRef.current
-        if (!recorder || !context || recorder.state !== 'recording') { release(); setPhase('idle'); return }
-        const span = inputActions?.captureInsertion ? inputActions.captureInsertion() : undefined
-        setPhase('busy')
+      const sendPartial = async (session) => {
+        if (session.cancelled || session.finishing || session.inFlight) return
+        if (session.totalSamples < MIN_STREAM_SAMPLES) return
+        session.inFlight = true
+        const controller = new AbortController()
+        session.controller = controller
         try {
-          await new Promise(resolve => { recorder.onstop = () => resolve(); recorder.stop() })
-          streamRef.current?.getTracks().forEach(track => track.stop())
-          const blob = new Blob(chunksRef.current, { type: recorder.mimeType })
-          chunksRef.current = []
-          if (blob.size === 0) throw new Error('empty recording')
-          const decoded = await context.decodeAudioData(await blob.arrayBuffer())
-          const offline = new OfflineAudioContext(1, Math.max(1, Math.floor(decoded.duration * 16000)), 16000)
-          const source = offline.createBufferSource()
-          source.buffer = decoded
-          source.connect(offline.destination)
-          source.start()
-          const resampled = await offline.startRendering()
-          const wav = encodeWave(resampled.getChannelData(0))
-          const response = await fetch('/magpie-voice/transcribe', { method: 'POST', body: wav })
+          const response = await fetch('/magpie-voice/transcribe', {
+            method: 'POST', body: encodeWave(collectSamples(session)), signal: controller.signal,
+          })
           const result = await response.json()
           if (!response.ok) throw new Error(result?.error || 'transcribe failed')
+          if (session.cancelled || session.finishing || sessionRef.current !== session) return
+          const text = typeof result?.text === 'string' ? result.text : ''
+          if (text.length > 0) applyTranscript(session, inputActions, text)
+        } catch {
+          // Partial failures stay silent; the final request reports errors.
+        } finally {
+          if (session.controller === controller) session.controller = null
+          session.inFlight = false
+        }
+      }
+
+      const finish = async () => {
+        const session = sessionRef.current
+        if (!session || session.finishing || session.phase !== 'recording') return
+        session.finishing = true
+        const samples = collectSamples(session)
+        releaseAudio(session)
+        setPhase('busy')
+        try {
+          if (samples.length === 0) throw new Error('没有录到音频')
+          const response = await fetch('/magpie-voice/transcribe', { method: 'POST', body: encodeWave(samples) })
+          const result = await response.json()
+          if (!response.ok) throw new Error(result?.error || '转写失败')
           const text = typeof result?.text === 'string' ? result.text : ''
           if (text.length > 0) {
-            let inserted = false
-            if (inputActions?.insertText && span !== undefined) inserted = inputActions.insertText(text, span)
-            if (!inserted && inputActions?.insertText) inserted = inputActions.insertText(text, inputActions.captureInsertion())
-            if (!inserted) {
-              const target = document.activeElement
-              if (target && typeof target.setRangeText === 'function') {
-                const start = target.selectionStart ?? target.value.length
-                target.setRangeText(text, start, target.selectionEnd ?? start, 'end')
-                target.dispatchEvent(new Event('input', { bubbles: true }))
-                inserted = true
-              }
-            }
-            setMessage(inserted ? text : text)
-          } else {
-            setMessage('no text')
+            applyTranscript(session, inputActions, text)
+          } else if (session.insertion?.lastText.length === 0) {
+            setError('没有识别到文字')
           }
-        } catch (error) {
-          setMessage(error instanceof Error ? error.message : String(error))
+        } catch (failure) {
+          setError(describeError(failure))
         } finally {
-          release()
+          if (sessionRef.current === session) sessionRef.current = null
           setPhase('idle')
         }
       }
 
       const start = async () => {
-        if (!navigator.mediaDevices || typeof MediaRecorder === 'undefined') return
-        setMessage('')
-        setPhase('recording')
+        if (!navigator.mediaDevices || typeof AudioContext === 'undefined') return
+        if (sessionRef.current) return
+        setError('')
+        setPhase('requesting')
+        const baseDraft = liveDraftRef.current
+        const span = inputActions?.captureInsertion ? inputActions.captureInsertion() : undefined
+        const startPos = span && Number.isFinite(span.start) ? span.start : baseDraft.length
+        const endPos = span && Number.isFinite(span.end) ? span.end : startPos
+        const session = {
+          phase: 'requesting', cancelled: false, finishing: false, inFlight: false,
+          samples: [], totalSamples: 0, timer: null, maxTimer: null, controller: null,
+          stream: null, context: null, source: null, processor: null, sink: null,
+          liveDraft: baseDraft,
+          insertion: {
+            baseDraft, start: startPos, end: endPos, lastText: '', appliedDraft: baseDraft,
+            mode: hasReferencesRef.current ? 'append' : 'set',
+          },
+        }
+        sessionRef.current = session
         try {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: false })
-          streamRef.current = stream
-          const context = new AudioContext()
-          contextRef.current = context
-          const recorder = new MediaRecorder(stream)
-          recorderRef.current = recorder
-          recorder.ondataavailable = event => { if (event.data.size > 0) chunksRef.current.push(event.data) }
-          recorder.start()
-          timerRef.current = setTimeout(() => { void finish() }, 60000)
-        } catch (error) {
-          release()
-          setPhase('idle')
-          setMessage(error instanceof Error ? error.message : String(error))
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true }, video: false,
+          })
+          if (session.cancelled) { stream.getTracks().forEach(track => track.stop()); return }
+          session.stream = stream
+          const context = new AudioContext({ sampleRate: SAMPLE_RATE })
+          session.context = context
+          if (context.state === 'suspended') void context.resume().catch(() => {})
+          const source = context.createMediaStreamSource(stream)
+          const processor = context.createScriptProcessor(4096, 1, 1)
+          processor.onaudioprocess = event => {
+            if (session.cancelled || session.finishing) return
+            const input = event.inputBuffer.getChannelData(0)
+            session.samples.push(new Float32Array(input))
+            session.totalSamples += input.length
+          }
+          const sink = context.createGain()
+          sink.gain.value = 0
+          source.connect(processor)
+          processor.connect(sink)
+          sink.connect(context.destination)
+          session.source = source
+          session.processor = processor
+          session.sink = sink
+          session.phase = 'recording'
+          setPhase('recording')
+          session.timer = setInterval(() => { void sendPartial(session) }, STREAM_INTERVAL_MS)
+          session.maxTimer = setTimeout(() => { void finish() }, MAX_RECORDING_MS)
+        } catch (failure) {
+          releaseAudio(session)
+          if (sessionRef.current === session) sessionRef.current = null
+          if (!session.cancelled) {
+            setError(describeError(failure))
+            setPhase('idle')
+          }
         }
       }
 
+      React.useEffect(() => {
+        const session = sessionRef.current
+        if (session) session.liveDraft = liveDraft
+      }, [liveDraft])
+
       if (!running) return null
       const busy = phase === 'busy'
-      return h('span', { title: message || (phase === 'recording' ? 'Stop recording' : 'Voice input'), style: { display: 'inline-flex', alignItems: 'center' } },
+      const requesting = phase === 'requesting'
+      const label = error
+        ? error
+        : phase === 'recording' ? '停止录音'
+          : requesting ? '正在请求麦克风权限'
+            : busy ? '正在识别' : '语音输入'
+      return h('span', { title: label, style: { display: 'inline-flex', alignItems: 'center' } },
         h('button', {
-          type: 'button', disabled: busy,
+          type: 'button', disabled: busy || requesting, 'aria-label': label,
           onClick: () => { if (phase === 'recording') void finish(); else void start() },
-          style: { width: 30, height: 30, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', border: 'none', background: 'transparent', cursor: busy ? 'default' : 'pointer', padding: 0, opacity: busy ? 0.5 : 1 },
+          style: {
+            width: 30, height: 30, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+            border: 'none', background: 'transparent', cursor: busy || requesting ? 'default' : 'pointer',
+            padding: 0, opacity: busy || requesting ? 0.5 : 1,
+          },
         }, phase === 'recording' ? h(StopIcon) : h(MicIcon)))
     }
 
@@ -206,10 +316,11 @@ window.__ModuleLoader__.load({
       }
 
       if (!running) return null
+      const label = busy ? '正在合成语音' : playing ? '停止朗读' : '朗读'
       return h('button', {
-        type: 'button', disabled: busy,
+        type: 'button', disabled: busy, 'aria-label': label,
         onClick: () => { void toggle() },
-        title: playing ? 'Stop reading' : 'Read aloud',
+        title: label,
         style: { width: 24, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', border: 'none', background: 'transparent', cursor: busy ? 'default' : 'pointer', padding: 0, opacity: busy ? 0.5 : 1 },
       }, h(ReadIcon))
     }
@@ -235,7 +346,7 @@ window.__ModuleLoader__.load({
 
         ctx.slots.inject('conversation.input.activity', () => ctx.slots.register({
           name: 'conversation.input.activity', id: 'magpie-voice-mic', order: 30,
-        }, props => h(MicButton, { status, inputActions: props.inputActions })))
+        }, props => h(MicButton, { status, inputActions: props.inputActions, useInput: props.useInput })))
 
         ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register({
           name: 'conversation.chat.assistant-actions', id: 'magpie-read-aloud', order: 30,

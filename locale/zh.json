@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Magpie 语音输入与朗读",
-    "description": "用本机 Magpie 网关驱动语音输入和朗读按钮，沿用 DSH 官方语音图标。启用时探测 Magpie，之后每 50 秒复检一次，只有 Magpie 有响应时按钮才显示。需要本机 Magpie 运行在 http://127.0.0.1:3425。音频和文本只发往本机 Magpie 网关。",
+    "description": "用本机 Magpie 网关驱动语音输入和朗读按钮，图标组合 Magpie 官方标志与 DSH 官方朗读、语音输入图标。录音期间每秒识别一次并实时更新输入框文字，停止后用最终结果替换。启用时探测 Magpie，之后每 50 秒复检一次，只有 Magpie 有响应时按钮才显示。需要本机 Magpie 运行在 http://127.0.0.1:3425。音频和文本只发往本机 Magpie 网关。",
     "detail": "docs/DETAIL.zh.md"
   }
 }
