@@ -72,6 +72,53 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function cleanSpeechText(text) {
+      return text
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/`([^`]*)`/g, '$1')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/[*_~#>]+/g, ' ')
+        .replace(/\r/g, '')
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\n{2,}/g, '\n')
+        .trim()
+    }
+
+    function splitSpeechSegments(text, chunkSize = 100) {
+      const clean = cleanSpeechText(text)
+      if (clean === '') return []
+      const sentences = clean.replace(/\n+/g, '。').match(/[^。！？!?；;.]+[。！？!?；;.]*/g) || [clean]
+      const pieces = []
+      for (const raw of sentences) {
+        const sentence = raw.trim()
+        if (sentence === '') continue
+        if (sentence.length <= chunkSize) { pieces.push(sentence); continue }
+        const parts = sentence.match(/[^，,、：:]+[，,、：:]*/g) || [sentence]
+        let buffer = ''
+        for (const rawPart of parts) {
+          let part = rawPart.trim()
+          while (part.length > chunkSize) {
+            if (buffer !== '') { pieces.push(buffer); buffer = '' }
+            pieces.push(part.slice(0, chunkSize))
+            part = part.slice(chunkSize)
+          }
+          if (part === '') continue
+          if (buffer !== '' && buffer.length + part.length > chunkSize) { pieces.push(buffer); buffer = part }
+          else buffer += part
+        }
+        if (buffer !== '') pieces.push(buffer)
+      }
+      const segments = []
+      let current = ''
+      for (const piece of pieces) {
+        if (current !== '' && current.length + piece.length > chunkSize) { segments.push(current); current = piece }
+        else current += piece
+      }
+      if (current !== '') segments.push(current)
+      return segments
+    }
+
     function collectSamples(session, limit) {
       const count = Math.max(0, Math.min(session.totalSamples, limit ?? session.totalSamples))
       const merged = new Float32Array(count)
@@ -313,57 +360,124 @@ window.__ModuleLoader__.load({
       const running = React.useSyncExternalStore(status.subscribe, status.getSnapshot)
       const [busy, setBusy] = React.useState(false)
       const [playing, setPlaying] = React.useState(false)
-      const audioRef = React.useRef(null)
+      const [error, setError] = React.useState('')
+      const sessionRef = React.useRef(null)
 
-      const stop = () => {
-        const audio = audioRef.current
-        audioRef.current = null
-        if (audio) { try { audio.pause() } catch {} }
+      const stop = (keepError) => {
+        const session = sessionRef.current
+        if (!session) return
+        session.cancelled = true
+        sessionRef.current = null
+        for (const controller of session.controllers) { try { controller.abort() } catch {} }
+        session.controllers.clear()
+        for (const source of session.sources) { try { source.stop() } catch {} }
+        session.sources.clear()
+        const context = session.context
+        if (context && context.state !== 'closed') void context.close().catch(() => {})
         setPlaying(false)
+        setBusy(false)
+        if (!keepError) setError('')
       }
 
-      React.useEffect(() => () => { stop() }, [])
+      React.useEffect(() => () => { stop(true) }, [])
 
-      const toggle = async () => {
-        if (playing) { stop(); return }
+      const start = async () => {
         if (!sessionId || !messageId) return
+        setError('')
         setBusy(true)
+        const context = new (window.AudioContext || window.webkitAudioContext)()
+        const session = {
+          cancelled: false, context, sources: new Set(), controllers: new Set(),
+          nextStartTime: 0, allScheduled: false,
+        }
+        sessionRef.current = session
+        if (context.state === 'suspended') void context.resume().catch(() => {})
         try {
           const infoResponse = await fetch('/magpie-voice/message', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ sessionId, messageId }),
           })
           const info = await infoResponse.json()
-          if (!infoResponse.ok) throw new Error(info?.error || 'message read failed')
-          if (typeof info?.text !== 'string' || info.text.length === 0) return
-          const speechResponse = await fetch('/magpie-voice/synthesize', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text: info.text }),
-          })
-          if (!speechResponse.ok) {
-            const err = await speechResponse.json().catch(() => ({}))
-            throw new Error(err?.error || 'synthesize failed')
+          if (!infoResponse.ok) throw new Error(info?.error || '读取回复失败')
+          if (session.cancelled) return
+          const segments = typeof info?.text === 'string' ? splitSpeechSegments(info.text) : []
+          if (segments.length === 0) { stop(true); setError('没有可朗读的文字'); return }
+
+          const fetchSegment = (index) => {
+            const controller = new AbortController()
+            session.controllers.add(controller)
+            return (async () => {
+              const response = await fetch('/magpie-voice/synthesize', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text: segments[index] }),
+                signal: controller.signal,
+              })
+              if (!response.ok) {
+                const detail = await response.json().catch(() => ({}))
+                throw new Error(detail?.error || '语音合成失败')
+              }
+              const bytes = await response.arrayBuffer()
+              session.controllers.delete(controller)
+              if (session.cancelled) return null
+              return await context.decodeAudioData(bytes)
+            })()
           }
-          const blob = await speechResponse.blob()
-          const audio = new Audio(URL.createObjectURL(blob))
-          audioRef.current = audio
-          audio.onended = () => { if (audioRef.current === audio) audioRef.current = null; setPlaying(false) }
-          await audio.play()
-          setPlaying(true)
-        } catch {
-          setPlaying(false)
-        } finally {
-          setBusy(false)
+
+          const PREFETCH = 2
+          const tasks = []
+          const prefetch = (index) => {
+            if (index < segments.length && tasks[index] === undefined) tasks[index] = fetchSegment(index)
+          }
+          prefetch(0)
+          prefetch(1)
+          let started = false
+          for (let i = 0; i < segments.length; i++) {
+            if (session.cancelled) return
+            const buffer = await tasks[i]
+            if (session.cancelled) return
+            if (!buffer) continue
+            prefetch(i + PREFETCH)
+            const source = context.createBufferSource()
+            source.buffer = buffer
+            source.connect(context.destination)
+            const startAt = Math.max(context.currentTime + 0.05, session.nextStartTime)
+            session.nextStartTime = startAt + buffer.duration
+            session.sources.add(source)
+            source.onended = () => {
+              session.sources.delete(source)
+              if (sessionRef.current !== session) return
+              if (session.allScheduled && session.sources.size === 0) {
+                sessionRef.current = null
+                setPlaying(false)
+                setBusy(false)
+                if (context.state !== 'closed') void context.close().catch(() => {})
+              }
+            }
+            source.start(startAt)
+            if (!started) { started = true; setBusy(false); setPlaying(true) }
+          }
+          session.allScheduled = true
+          if (session.sources.size === 0) {
+            sessionRef.current = null
+            setPlaying(false)
+            setBusy(false)
+            if (context.state !== 'closed') void context.close().catch(() => {})
+          }
+        } catch (failure) {
+          if (sessionRef.current === session) {
+            stop(true)
+            setError(describeError(failure))
+          }
         }
       }
 
       if (!running) return null
-      const label = busy ? '正在合成语音' : playing ? '停止朗读' : '朗读'
+      const label = error ? error : busy ? '正在合成语音' : playing ? '停止朗读' : '朗读'
       return h('button', {
-        type: 'button', disabled: busy, 'aria-label': label,
-        onClick: () => { void toggle() },
+        type: 'button', 'aria-label': label,
+        onClick: () => { if (sessionRef.current) stop(false); else void start() },
         title: label,
-        style: { width: 24, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', border: 'none', background: 'transparent', cursor: busy ? 'default' : 'pointer', padding: 0, opacity: busy ? 0.5 : 1 },
+        style: { width: 24, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, opacity: busy ? 0.5 : 1 },
       }, h(ReadIcon))
     }
 

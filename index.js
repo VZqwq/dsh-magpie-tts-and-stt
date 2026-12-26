@@ -88,25 +88,14 @@ async function readBody(req, maxBytes = 16 * 1024 * 1024) {
   return Buffer.concat(chunks)
 }
 
-function wavDataChunk(buffer) {
-  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+function isWav(buffer) {
+  if (buffer.byteLength < 12) return false
   const ascii = (offset, count) => {
     let text = ''
-    for (let i = 0; i < count; i++) text += String.fromCharCode(view.getUint8(offset + i))
+    for (let i = 0; i < count; i++) text += String.fromCharCode(buffer[offset + i])
     return text
   }
-  if (buffer.byteLength < 12 || ascii(0, 4) !== 'RIFF' || ascii(8, 4) !== 'WAVE') {
-    throw new Error('Magpie TTS returned data that is not a WAV file')
-  }
-  let offset = 12
-  while (offset + 8 <= buffer.byteLength) {
-    const id = ascii(offset, 4)
-    const size = view.getUint32(offset + 4, true)
-    const start = offset + 8
-    if (id === 'data') return { start, size }
-    offset = start + size + (size % 2)
-  }
-  throw new Error('Magpie TTS WAV has no data chunk')
+  return ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WAVE'
 }
 
 function multipartBody(recording, model) {
@@ -138,7 +127,7 @@ async function synthesize(options, text, voice, signal) {
   const response = await fetch(`${options.baseUrl}/audio/speech`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: options.ttsModel, input: text, voice: voice || options.voice }),
+    body: JSON.stringify({ model: options.ttsModel, input: text, voice: voice || options.voice, stream: true }),
     signal,
   })
   if (!response.ok) {
@@ -147,10 +136,8 @@ async function synthesize(options, text, voice, signal) {
   }
   const bytes = new Uint8Array(await response.arrayBuffer())
   if (bytes.byteLength === 0) throw new Error('Magpie TTS returned no audio')
-  const chunk = wavDataChunk(bytes)
-  const end = chunk.start + chunk.size
-  if (end > bytes.byteLength) throw new Error('Magpie TTS WAV data chunk is truncated')
-  return bytes.slice(chunk.start, end)
+  if (!isWav(bytes)) throw new Error('Magpie TTS returned data that is not a WAV file')
+  return bytes
 }
 
 function textOfMessage(message) {
@@ -232,13 +219,13 @@ export function apply(ctx, config = {}) {
         const raw = await readBody(req)
         const body = JSON.parse(raw.toString('utf8'))
         if (typeof body?.text !== 'string' || body.text.length === 0) return sendJson(res, { error: 'empty text' }, 400)
-        const pcm = await synthesize(options, body.text, body.voice, new AbortController().signal)
+        const wav = await synthesize(options, body.text, body.voice, new AbortController().signal)
         res.writeHead(200, {
           'Content-Type': 'audio/wav',
           'Cache-Control': 'no-store',
-          'Content-Length': pcm.length,
+          'Content-Length': wav.length,
         })
-        res.end(Buffer.from(pcm))
+        res.end(Buffer.from(wav))
       } catch (error) {
         if (!res.headersSent) return sendJson(res, { error: error instanceof Error ? error.message : String(error) }, 500)
         res.end()

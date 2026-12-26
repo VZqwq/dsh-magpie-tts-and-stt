@@ -8,7 +8,7 @@ A DSH plugin that adds voice input and read aloud buttons backed by the local Ma
 
 - Probes the local Magpie gateway (`http://127.0.0.1:3425` by default) on enable, then rechecks every 50 seconds. Buttons show only while Magpie answers.
 - Adds a microphone button to the composer tool row. Clicking it requests microphone access first and enters the recording state only after access is granted. Audio is captured as 16 kHz mono PCM; while recording, each finished phrase after a detected pause is sent to Magpie's `workbuddy/workbuddy-transcribe` and the live transcript updates in the input box. Stopping replaces it with the final transcript after a 250 ms grace period and trailing silence padding, avoiding cuts in the middle of a word.
-- Adds a read aloud action under each assistant reply. The reply text is read from the Session log, synthesized by Magpie's `workbuddy/workbuddy-tts`, and played in the browser.
+- Adds a read aloud action under each assistant reply. The reply text is read from the Session log, split into sentence segments of about 100 characters, synthesized segment by segment with Magpie's `workbuddy/workbuddy-tts`, and scheduled back-to-back with Web Audio for gapless playback; playback starts as soon as the first segment is ready while later segments are prefetched, and clicking again stops it.
 - Serves its own buttons and Host routes, so clicking them never prompts to enable another plugin. Audio and text go only to your local Magpie gateway.
 
 ## Requirements
